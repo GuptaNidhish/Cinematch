@@ -2,7 +2,7 @@
 
 **Version:** 1.0  
 **Date:** August 21, 2026  
-**Scope:** Auth · Onboarding Quiz · FAISS-backed Recommendations · Home Grid · Hover Trailer · Vector Search · Navbar  
+**Scope:** Auth · Onboarding Quiz · pgvector-backed Recommendations · Home Grid · Hover Trailer · Vector Search · Navbar  
 **Out of Scope (deferred):** Social features · Subscriptions/Payments · Admin Dashboard · Notifications
 
 ---
@@ -15,13 +15,13 @@
 4. [Database Schema — Phase 1 Only](#4-database-schema--phase-1-only)
 5. [API Endpoints — Phase 1](#5-api-endpoints--phase-1)
 6. [Movie Embedding Strategy](#6-movie-embedding-strategy)
-7. [FAISS Index: Build, Store, Reload](#7-faiss-index-build-store-reload)
+7. [pgvector: Similarity Search, Storage, and Query Design](#7-pgvector-similarity-search-storage-and-query-design)
 8. [Navbar Design Rationale](#8-navbar-design-rationale)
 9. [Open Questions You Must Decide Before Coding Begins](#9-open-questions-you-must-decide-before-coding-begins)
 
 ---
 
-## 1. Architecture Deviation: FAISS vs SRS §27.8
+## 1. Architecture Deviation: pgvector vs SRS §27.8
 
 > **This is the single most structurally significant decision in Phase 1. Read this section first.**
 
@@ -34,50 +34,70 @@
 
 ### What you're asking for instead
 
-Use **FAISS similarity search over precomputed movie embeddings** as the recommendation engine starting in Phase 1.
+Use **pgvector similarity search over precomputed movie embeddings** stored natively in PostgreSQL as the recommendation engine starting in Phase 1.
 
 ### What this implies — explicitly
 
-**1. You now have a Python service in Phase 1, not Phase 2.**
+**1. No Python microservice is needed in Phase 1.**
 
-FAISS is a C++ library with a Python binding (`faiss-cpu` / `faiss-gpu`). It has no stable Node.js binding suitable for production. This means you must introduce a **Python FastAPI microservice** now. The SRS called this "polyglot complexity" it wanted to defer — you are choosing to take on that complexity in Phase 1. That's fine, but you should know it upfront.
+Unlike FAISS, pgvector is a PostgreSQL extension. Similarity queries are SQL — they run inside your existing database using the `<=>` (cosine distance) or `<#>` (negative inner product) operators. The Node.js backend queries pgvector the same way it queries any other table, through Prisma (using raw SQL for the vector operations) or via a lightweight Prisma extension. There is no separate process, no new language, no inter-service HTTP. The SRS's "avoids polyglot complexity" goal is actually **preserved** with pgvector, while still getting vector similarity.
 
-**2. The Node.js backend does not talk to FAISS directly.**
-
-The main Node.js/Express backend will call the Python service over HTTP (internal network). Concretely:
+**2. The overall architecture stays exactly two services: Node.js API + PostgreSQL.**
 
 ```
-Browser → Node.js API (Express)
-              ↓ internal HTTP POST /recommend
-         Python FastAPI (FAISS service)
-              ↓ reads
-         FAISS index file + movie_embeddings table in PostgreSQL
+Browser → Node.js API (Express + Prisma)
+              ↓ SQL  SELECT ... ORDER BY embedding <=> $1 LIMIT 20
+         PostgreSQL + pgvector extension
+              (movie_embeddings and user_preference_vectors stored here)
 ```
 
-The Python service is not user-facing. It accepts internal requests only (no JWT, no CORS — network-level isolation is sufficient for Phase 1).
+No sidecar service. No internal HTTP. No port management. Redis remains only for caching and rate limiting, as in the SRS.
 
-**3. Embeddings must be generated before the FAISS index can be built.**
+**3. Embeddings must still be generated before similarity queries can run.**
 
-The SRS-recommended CBF worked on raw TMDB metadata (genres, cast keywords) at score time. FAISS requires dense float vectors upfront, generated offline as a batch job. This adds a data pipeline step that the SRS did not include:
+pgvector stores the vectors; it does not generate them. You still need an embedding generation step — a Node.js script (using the `@xenova/transformers` package, which runs the `all-MiniLM-L6-v2` model via ONNX Runtime in Node.js without any Python) or an external API call (OpenAI). This runs as a background job after TMDB ingestion. The pipeline is:
 
 ```
-TMDB ingest → store metadata in PostgreSQL → embedding generation batch job
-→ store vectors in movie_embeddings table → build FAISS index → serve queries
+TMDB ingest → store metadata in PostgreSQL → Node.js embedding job
+→ store vectors in movie_embeddings table (vector column) → pgvector queries ready
 ```
 
-**4. The user preference vector must also be a dense float vector.**
+**4. The user preference vector is the same concept, just stored and queried differently.**
 
-Instead of a weighted keyword overlap score (SRS §FR-REC-002), you build a **user vector** by taking a weighted average of the embedding vectors of movies the user has liked (rating ≥ 4, or favorited), downweighting vectors of movies they disliked (rating ≤ 2). This vector is then used as the query to FAISS.
+Instead of sending a vector to an external FAISS service, you compute the weighted average of liked-movie embeddings in Node.js, then issue a single SQL query:
 
-For onboarding quiz cold-start (no ratings yet): construct the user vector from the genre/cast/era preferences they selected, by finding the centroid of embeddings of representative movies for those preferences (e.g. top-rated movies in each selected genre).
+```sql
+SELECT m.*, (me.embedding <=> $1::vector) AS distance
+FROM movie_embeddings me
+JOIN movies m ON me.movie_id = m.id
+WHERE me.movie_id NOT IN (SELECT movie_id FROM ratings WHERE user_id = $2)
+ORDER BY me.embedding <=> $1::vector
+LIMIT 20;
+```
 
-**5. The "similar movies" search feature is trivially supported.**
+The query vector `$1` is the user's preference vector, serialized as a PostgreSQL `vector` literal. Everything stays inside Postgres.
 
-When the user searches and selects a movie, you simply use that movie's stored embedding as the FAISS query vector. This is the same lookup path, just with a movie vector instead of a user vector. No extra work required.
+**5. The "similar movies" search feature is identically simple.**
 
-**6. JWT signing algorithm: use HS256 for Phase 1 (per SRS D-003).**
+When the user selects a movie, fetch that movie's `embedding` from `movie_embeddings`, then run the same `ORDER BY embedding <=> $movie_vector LIMIT N` query. No extra service, no HTTP call — just a parameterized SQL query.
 
-The SRS recommends RS256 when a Python microservice is added. However, since the Python service is internal-only (not user-facing and not validating JWTs), HS256 remains appropriate for Phase 1. Upgrade to RS256 when the Python service needs to validate user identity independently (Phase 2 with collaborative filtering).
+**6. JWT and hosting remain exactly as SRS specifies.**
+
+HS256 stays for Phase 1 (SRS D-003). No Python service means no inter-service auth concern at all. Hosting is Vercel (frontend) + Render (Node.js API + managed PostgreSQL with pgvector). No extra Render service for an ML process.
+
+**7. Trade-offs vs FAISS — be aware of these.**
+
+| Concern | pgvector | FAISS (original ask) |
+|---|---|---|
+| Extra service to run | ❌ None | ✅ Python FastAPI process |
+| Query speed (50K movies) | ✅ ~1–5ms with HNSW index | ✅ Sub-ms (in-memory) |
+| Embedding generation language | Node.js (`@xenova/transformers`) or OpenAI API | Python (`sentence-transformers`) |
+| Index freshness | Automatic — insert row, queryable instantly | Requires explicit index rebuild + reload |
+| Scale ceiling | ~1M vectors with HNSW (more than sufficient for Phase 1) | Scales to billions but irrelevant here |
+| Operational complexity | Low — single DB | Medium — DB + Python service + index file management |
+| Prisma integration | Raw SQL for vector ops (minor friction) | HTTP client call |
+
+**pgvector is the right choice for Phase 1** given the scale (5K–50K movies) and the goal of avoiding unnecessary polyglot complexity. FAISS becomes worth it only if you need sub-millisecond ANN over millions of vectors.
 
 ---
 
@@ -92,15 +112,14 @@ Following SRS §27 except where noted.
 | **Server state** | TanStack Query (React Query v5) | ✅ SRS §27.6 |
 | **Client state** | Zustand | ✅ SRS §27.6 |
 | **Backend** | Node.js + Express + TypeScript | ✅ SRS §27.2 |
-| **ORM** | Prisma | ✅ SRS §27.5 |
-| **Database** | PostgreSQL 16 | ✅ SRS §27.3 |
+| **ORM** | Prisma + `prisma-client-js` (raw SQL for vector ops) | ✅ SRS §27.5 |
+| **Database** | PostgreSQL 16 + **pgvector extension** | ⚠️ **DEVIATION from SRS §27.8** — vector similarity runs inside Postgres; no Python microservice needed |
+| **Vector similarity** | **pgvector** (`vector` column type, HNSW index, `<=>` cosine operator) | ⚠️ **New — not in SRS** — replaces Node.js CBF scoring and defers any Python service to Phase 2 |
+| **Embedding generation** | **`@xenova/transformers` (Node.js)** running `all-MiniLM-L6-v2` via ONNX Runtime, or OpenAI `text-embedding-3-small` API | ⚠️ **New — not in SRS** — runs as a Node.js background job; no Python required |
 | **Cache / Rate Limits** | Redis (Upstash in prod, Docker locally) | ✅ SRS §14.2 |
 | **Email** | Nodemailer + Ethereal (dev), SendGrid (prod) | ✅ SRS §27.7 |
-| **FAISS Recommendation Service** | **Python 3.11 + FastAPI + faiss-cpu** | ⚠️ **DEVIATION from SRS §27.8** — Python service introduced in Phase 1, not Phase 2 |
-| **Embeddings** | `sentence-transformers` (all-MiniLM-L6-v2) or OpenAI `text-embedding-3-small` | ⚠️ **New — not in SRS** — see §6 below |
-| **FAISS index** | `IndexFlatIP` (inner product / cosine after normalization) | ⚠️ **New — not in SRS** |
 | **Avatar storage** | Cloudinary (free tier) | ✅ SRS §27.9 |
-| **Hosting** | Vercel (frontend) + Render (Node backend) + Render/Railway (Python service) + Upstash Redis | ✅ SRS §27.9 + Python service added |
+| **Hosting** | Vercel (frontend) + Render (Node.js API + managed PostgreSQL with pgvector) + Upstash Redis | ✅ SRS §27.9 — no extra ML service |
 | **Validation** | Zod (backend) | ✅ SRS D-008 |
 | **Password hashing** | bcrypt, cost factor 12 | ✅ SRS §13.1 |
 | **JWT** | HS256, access 15 min, refresh 7 days | ✅ SRS A-005/006, D-003 |
@@ -113,9 +132,9 @@ Each step is independently testable before the next depends on it.
 
 ### Step 1 — Project Scaffold & Infra
 
-**What:** Monorepo structure (`/frontend`, `/backend`, `/ml-service`), Docker Compose (Postgres + Redis), environment variable templates, Prisma schema for Phase 1 tables, ESLint + Prettier, health check endpoint.
+**What:** Monorepo structure (`/frontend`, `/backend`), Docker Compose (Postgres with pgvector + Redis), environment variable templates, Prisma schema for Phase 1 tables (including `pgvector` extension migration), ESLint + Prettier, health check endpoint.
 
-**Testable:** `GET /api/v1/health` returns `{ status: "ok", db: "connected", cache: "connected" }`.
+**Testable:** `GET /api/v1/health` returns `{ status: "ok", db: "connected", cache: "connected" }`. Verify pgvector is enabled: `SELECT * FROM pg_extension WHERE extname = 'vector';` returns a row.
 
 ---
 
@@ -154,9 +173,9 @@ Each step is independently testable before the next depends on it.
 
 ---
 
-### Step 4 — Embedding Generation (Python Batch Job)
+### Step 4 — Embedding Generation (Node.js Background Job)
 
-**What:** A Python script (`/ml-service/scripts/generate_embeddings.py`) that reads all movies from PostgreSQL and generates a fixed-dimension float vector for each, storing them in the `movie_embeddings` table.
+**What:** A Node.js script (`/backend/src/jobs/generateEmbeddings.job.ts`) that reads all movies from PostgreSQL, generates a fixed-dimension float vector for each, and writes them into the `movie_embeddings` table using the pgvector `vector` column type.
 
 **What feeds the embedding vector:**
 
@@ -169,33 +188,84 @@ Keywords: {kw1}, {kw2}, {kw3}. Year: {release_year}.
 Language: {original_language}.
 ```
 
-This single string is passed to the sentence-transformer model (or OpenAI API), producing a 384-dim (MiniLM) or 1536-dim (OpenAI) L2-normalized float32 vector.
+This single string is passed to the embedding model, producing a 384-dim (MiniLM) or 1536-dim (OpenAI) L2-normalized float32 vector stored as a `vector(384)` or `vector(1536)` column.
 
 **Embedding model choice (see §9 — Open Questions for the final decision):**
 
-| Model | Cost | Speed | Quality | Infra |
-|---|---|---|---|---|
-| `all-MiniLM-L6-v2` (local) | Free | Fast | Good for English | Runs in Python service — no external API |
-| `text-embedding-3-small` (OpenAI) | ~$0.02/1M tokens | Fast | Higher | Requires OpenAI API key + cost |
+| Model | Cost | Infra | Output dim |
+|---|---|---|---|
+| `all-MiniLM-L6-v2` via `@xenova/transformers` | Free | Runs in Node.js process via ONNX Runtime — no Python | 384 |
+| `text-embedding-3-small` (OpenAI API) | ~$0.02/1M tokens | HTTP call to OpenAI; requires API key | 1536 |
 
-**Recommendation:** Start with `all-MiniLM-L6-v2` (zero marginal cost, runs locally, 384 dims is more than sufficient for CBF). Switch to OpenAI if recommendation quality is unsatisfactory.
+**Recommendation:** Start with `all-MiniLM-L6-v2` via `@xenova/transformers` — zero cost, no Python, no external API dependency, 384 dims is more than sufficient for CBF at this scale.
+
+**How `@xenova/transformers` works in Node.js:**
+```typescript
+// backend/src/jobs/generateEmbeddings.job.ts
+import { pipeline } from '@xenova/transformers';
+
+const embedder = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
+const output = await embedder(text, { pooling: 'mean', normalize: true });
+const vector: number[] = Array.from(output.data); // 384-dim L2-normalized float32
+```
+
+The vector is then inserted using a Prisma raw query:
+```typescript
+await prisma.$executeRaw`
+  INSERT INTO movie_embeddings (movie_id, embedding, model_version, generated_at)
+  VALUES (${movieId}::uuid, ${JSON.stringify(vector)}::vector, ${MODEL_VERSION}, NOW())
+  ON CONFLICT (movie_id) DO UPDATE SET embedding = EXCLUDED.embedding, generated_at = NOW()
+`;
+```
 
 **When it runs:**
 - Initial run: manually triggered after TMDB ingestion populates movies.
-- Subsequent runs: triggered by a background job after new movies are ingested (daily, after the TMDB sync job).
-- Movies without embeddings are excluded from FAISS queries (fallback: return trending movies).
+- Subsequent runs: triggered by the Node.js TMDB sync job (daily) for any movies added since the last run.
+- Movies without embeddings are excluded from pgvector queries (fallback: return trending movies).
 
-**Testable:** After running, `movie_embeddings` table has one row per movie with a non-null `embedding` column.
+**Testable:** After running, `SELECT COUNT(*) FROM movie_embeddings;` equals the number of movies in the `movies` table.
 
 ---
 
-### Step 5 — FAISS Index Build & Python FastAPI Service
+### Step 5 — pgvector Index Creation & Similarity Query Layer (Node.js)
 
-**What:** The Python FastAPI service that (a) loads the FAISS index at startup, (b) exposes a single internal `/recommend` endpoint, and (c) exposes a `/similar` endpoint.
+**What:** Enable the HNSW index on the `movie_embeddings.embedding` column for fast approximate nearest-neighbour search. Add a `vectorSearch` service module in the Node.js backend that wraps the pgvector cosine similarity queries. No separate process or service.
 
-**See §7 for full FAISS detail.** At minimum, testable by:
-- `POST /recommend` with a query vector → returns list of `{tmdb_id, score}`.
-- `POST /similar` with a `movie_id` → returns list of `{tmdb_id, score}`.
+**HNSW index migration (Prisma raw migration):**
+```sql
+-- Run once after movie_embeddings is populated
+CREATE INDEX ON movie_embeddings USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64);
+```
+
+**Why HNSW over IVFFlat:**
+- HNSW has no training step — it can be built on any number of rows and updated incrementally as new movies are inserted, without rebuilding.
+- IVFFlat requires a training pass on a large dataset and must be rebuilt when the distribution changes. Not suitable for a growing catalogue.
+- HNSW at `m=16, ef_construction=64` gives >98% recall at 50K vectors with ~3ms query latency. Sufficient for Phase 1.
+
+**Node.js similarity query service (`/backend/src/services/vectorSearch.service.ts`):**
+```typescript
+// Returns top-N movie IDs ordered by cosine similarity to the query vector
+export async function findSimilarMovies(
+  queryVector: number[],
+  topK: number,
+  excludeMovieIds: string[]
+): Promise<{ movieId: string; score: number }[]> {
+  const vectorLiteral = `[${queryVector.join(',')}]`;
+  const results = await prisma.$queryRaw<{ movie_id: string; score: number }[]>`
+    SELECT me.movie_id::text, 1 - (me.embedding <=> ${vectorLiteral}::vector) AS score
+    FROM movie_embeddings me
+    WHERE me.movie_id != ALL(${excludeMovieIds}::uuid[])
+    ORDER BY me.embedding <=> ${vectorLiteral}::vector
+    LIMIT ${topK}
+  `;
+  return results;
+}
+```
+
+**Testable:** After the HNSW index is built, call `findSimilarMovies` with any 384-dim vector from `movie_embeddings` and verify the top result is the movie itself (score ≈ 1.0), and the next N results are semantically related movies.
+
+
 
 ---
 
@@ -214,10 +284,10 @@ This single string is passed to the sentence-transformer model (or OpenAI API), 
 
 **Preference vector construction (cold-start):**
 1. Find all movies in `movie_embeddings` that match the selected genres, contain the specified actors/directors in their cast, match the era, and whose keywords map to the selected mood.
-2. Take the weighted average of their embeddings (genre-matching movies weighted 1.0, cast-matching 0.8, era-matching 0.5, mood-matching 0.6).
+2. Take the weighted average of their embeddings in Node.js (genre-matching movies weighted 1.0, cast-matching 0.8, era-matching 0.5, mood-matching 0.6).
 3. L2-normalize the result.
-4. Store in `user_preference_vectors`.
-5. Run FAISS query with this vector to pre-populate the first recommendation batch.
+4. Store in `user_preference_vectors` as a `vector(384)` value.
+5. Run a pgvector cosine similarity query via `findSimilarMovies()` to pre-populate the first recommendation batch.
 
 **Skip behavior (per SRS FR-REC-007 and EC-015):** User can skip; `quiz_completed = false`; home page shows "Explore Popular Movies" until 5 explicit signals accumulate.
 
@@ -227,18 +297,18 @@ This single string is passed to the sentence-transformer model (or OpenAI API), 
 
 ### Step 7 — Recommendation Endpoint
 
-**What:** `GET /api/v1/recommendations` — fetches the user's pre-computed recommendations from Redis (or PostgreSQL if cache miss), calling the Python FAISS service to recompute if needed.
+**What:** `GET /api/v1/recommendations` — fetches the user's pre-computed recommendations from Redis (or PostgreSQL if cache miss), running a pgvector similarity query directly from Node.js to recompute if needed.
 
 **Full recommendation flow:**
 1. Check Redis cache (`recommendations:{userId}`, TTL 6h per SRS A-015).
 2. Cache hit → return.
-3. Cache miss → call Python service `POST /recommend` with user's preference vector.
-4. Python service runs FAISS query, returns top-N `{tmdb_id, score}` list.
-5. Node.js enriches with movie metadata from DB.
+3. Cache miss → fetch user's preference vector from `user_preference_vectors`.
+4. Call `findSimilarMovies(userVector, 20, alreadyRatedMovieIds)` — pure SQL, no HTTP.
+5. Node.js enriches results with movie metadata from DB (join with `movies` table).
 6. Store results in `recommendations` table + Redis.
 7. Return to client.
 
-**Invalidation triggers (per SRS FR-REC-006):** New rating added, favorite added, watchlist add → invalidate Redis key → recompute in background job.
+**Invalidation triggers (per SRS FR-REC-006):** New rating added, favorite added, watchlist add → invalidate Redis key → recompute preference vector → run pgvector query in background job (Node.js BullMQ or node-cron).
 
 **Recommendation refresh:** User can trigger `POST /api/v1/recommendations/refresh` (rate limited: 5/user/hour per SRS §13.6).
 
@@ -285,16 +355,16 @@ This single string is passed to the sentence-transformer model (or OpenAI API), 
 
 ### Step 10 — Vector Search ("Similar to this movie")
 
-**What:** When a user searches and selects a movie, the app fetches that movie's embedding and calls the FAISS service for similar movies, displaying them as recommendations.
+**What:** When a user searches and selects a movie, the app fetches that movie's embedding from `movie_embeddings` and runs a pgvector cosine similarity query in Node.js to return similar movies.
 
 **Flow:**
 1. User types in search bar → debounced 300ms (per SRS FR-MOV-003 A-002) → `GET /search/movies?q={query}`.
 2. Search returns matching movies from local DB (or TMDB search API fallback).
 3. User clicks/selects a movie from results.
-4. App calls `GET /movies/{id}/similar` → backend calls Python service `POST /similar` with the movie's embedding vector → returns top-N similar movies.
+4. App calls `GET /movies/{id}/similar` → backend fetches movie's `embedding` from `movie_embeddings`, calls `findSimilarMovies(movieEmbedding, 20, [movieId])` → pure SQL → returns top-N similar movies.
 5. Results displayed in a "Movies like {selected title}" grid.
 
-**This is NOT a text search of the catalogue.** Text search is only used to find the movie the user selects. The actual recommendations use FAISS vector similarity.
+**This is NOT a text search of the catalogue.** Text search is only used to find the movie the user selects. The actual recommendations use pgvector cosine similarity.
 
 **Testable:** Searching "Inception" and selecting it returns movies with semantically similar embeddings (Sci-Fi, psychological thriller), not just movies with "Inception" in the title.
 
@@ -479,16 +549,16 @@ From SRS §8.1. Junction table.
 
 ### `movie_embeddings` *(new — not in SRS)*
 
-> New table required by the FAISS deviation. Stores the precomputed float vector for each movie.
+> New table required by the pgvector deviation. Stores the precomputed float vector for each movie as a native `vector(N)` column using the pgvector extension.
 
 | Column | Type | Notes |
 |---|---|---|
 | `movie_id` | UUID PK FK → movies | 1:1 with movies |
-| `embedding` | vector(384) or JSONB | 384-dim float32 array (use pgvector if available; otherwise JSONB) |
-| `model_version` | VARCHAR(100) | e.g. `all-MiniLM-L6-v2-v1` — for cache invalidation on model change |
+| `embedding` | `vector(384)` | 384-dim L2-normalized float32 (MiniLM) or `vector(1536)` for OpenAI — decide before writing migration |
+| `model_version` | VARCHAR(100) | e.g. `all-MiniLM-L6-v2-v1` — used to invalidate embeddings when model changes |
 | `generated_at` | TIMESTAMPTZ | |
 
-> **Note on storage format:** Use the `pgvector` extension (`vector(384)` type) if your PostgreSQL host supports it (Render does). This enables native cosine similarity queries as a fallback if the FAISS service is down.
+> **Index:** `CREATE INDEX ON movie_embeddings USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);` — run after initial population. Gives ~3ms cosine search at 50K movies with >98% recall.
 
 ---
 
@@ -513,13 +583,13 @@ From SRS §8.1 — extended for Phase 1 quiz fields.
 
 ### `user_preference_vectors` *(new — not in SRS)*
 
-> New table required by FAISS. Stores the computed user preference vector used as the FAISS query.
+> New table required by the vector similarity approach. Stores the computed user preference vector used as the pgvector query input. Updated whenever a new rating, favorite, or quiz answer arrives.
 
 | Column | Type | Notes |
 |---|---|---|
 | `user_id` | UUID PK FK → users | |
-| `embedding` | vector(384) or JSONB | Weighted average of liked movie embeddings |
-| `signal_count` | INTEGER | Number of signals (ratings + favorites) used |
+| `embedding` | `vector(384)` | Weighted average of liked movie embeddings, L2-normalized; same dimension as `movie_embeddings.embedding` |
+| `signal_count` | INTEGER | Number of signals (ratings + favorites) used to build this vector |
 | `updated_at` | TIMESTAMPTZ | Invalidated when new ratings/favorites arrive |
 
 ---
@@ -581,7 +651,7 @@ From SRS §8.1. Phase 1 uses `category = 'FOR_YOU'` only.
 | `user_id` | UUID FK → users | |
 | `movie_id` | UUID FK → movies | |
 | `category` | VARCHAR(100) | `'FOR_YOU'` in Phase 1 |
-| `score` | DECIMAL(5,4) | FAISS cosine similarity score |
+| `score` | DECIMAL(5,4) | pgvector cosine similarity score (1 − cosine distance) |
 | `reason_movie_id` | UUID FK → movies | nullable — for Phase 2 explainability |
 | `reason_text` | TEXT | nullable |
 | `computed_at` | TIMESTAMPTZ | |
@@ -675,10 +745,10 @@ Error format: follows SRS §9.14 exactly.
 |---|---|---|---|
 | GET | `/movies` | No | Home page rows (trending, popular, top_rated) |
 | GET | `/movies/:id` | No | Movie detail page |
-| GET | `/movies/:id/similar` | No | **FAISS-powered** — calls Python service with movie's embedding |
+| GET | `/movies/:id/similar` | No | **pgvector-powered** — fetches movie's embedding, runs `ORDER BY embedding <=> $vector LIMIT N` in PostgreSQL |
 | GET | `/genres` | No | Genre list for onboarding quiz |
 
-> **Deviation:** SRS §9.3 `/movies/:id/similar` was intended to proxy TMDB's similar movies. In Phase 1, this endpoint calls the Python FAISS service instead. Results are embedding-similarity based, not TMDB-defined "similar."
+> **Deviation:** SRS §9.3 `/movies/:id/similar` was intended to proxy TMDB's similar movies. In Phase 1, this endpoint runs a pgvector cosine similarity query (`ORDER BY embedding <=> $movieVector LIMIT N`) directly inside PostgreSQL instead. Results are embedding-similarity based, not TMDB-defined "similar."
 
 > **Excluded:** `GET /movies/:id/trailer` (trailer key already in movie record), `GET /movies/genre/:genreId` (deferred).
 
@@ -690,7 +760,7 @@ Error format: follows SRS §9.14 exactly.
 |---|---|---|---|
 | GET | `/search/movies` | No | Text search to find a movie; debounced 300ms client-side |
 
-> **Clarification:** This returns movies for the user to *select from*. Selecting a movie then triggers `/movies/:id/similar` for FAISS-powered recommendations. This is not text-based CBF.
+> **Clarification:** This returns movies for the user to *select from*. Selecting a movie then triggers `/movies/:id/similar` for pgvector cosine similarity recommendations. This is not text-based CBF.
 
 > **Excluded:** `GET /search/users` (social — deferred).
 
@@ -750,7 +820,7 @@ Rating ≥ 4 or ≤ 2 triggers preference vector and recommendation cache invali
 |---|---|---|
 | GET | `/health` | No |
 
-Returns: `{ status, db, cache, mlService, uptime }` — includes Python service connectivity.
+Returns: `{ status, db, cache, pgvector, uptime }` — `pgvector` field confirms the extension is loaded (`SELECT 1 FROM pg_extension WHERE extname = 'vector'`).
 
 ---
 
@@ -792,9 +862,9 @@ This captures:
 
 | Trigger | Action |
 |---|---|
-| Manual seed (once, after initial TMDB ingest) | Run `generate_embeddings.py` for all movies in DB |
+| Manual seed (once, after initial TMDB ingest) | Run `generateEmbeddings.job.ts` for all movies in DB |
 | Daily cron (after TMDB sync job) | Generate embeddings for any movies added since last run |
-| Movie detail first-access (on-demand) | If movie fetched from TMDB on-demand and embedding is missing, queue generation; serve without FAISS until ready |
+| Movie detail first-access (on-demand) | If movie fetched from TMDB on-demand and embedding is missing, queue generation; serve trending fallback until embedding is ready |
 
 ### Embedding freshness
 
@@ -804,96 +874,124 @@ Embeddings do **not** need regeneration when TMDB ratings update. The text conte
 
 ---
 
-## 7. FAISS Index: Build, Store, Reload
+## 7. pgvector: Similarity Search, Storage, and Query Design
 
-### Index type
+### Extension setup
 
-`IndexFlatIP` (inner product) over L2-normalized vectors = cosine similarity.
+pgvector is a PostgreSQL extension. Enable it once per database:
 
-- **Why not IVF?** For 5,000–50,000 movies, `IndexFlatIP` (exact search) is sub-millisecond per query. IVF introduces quantization error and tuning complexity not justified at this scale.
-- **Normalization:** All movie embeddings are L2-normalized before insertion. User query vectors are also L2-normalized before querying. Inner product then equals cosine similarity.
-
-### Index build process
-
-```python
-# ml-service/scripts/build_index.py
-# 1. Load all embeddings from movie_embeddings table
-# 2. Stack into numpy float32 matrix (N × 384)
-# 3. L2-normalize each row
-# 4. Build IndexFlatIP and add all vectors
-# 5. Serialize with faiss.write_index() → /data/movies.index
-# 6. Write movie_id → FAISS row index mapping → /data/id_map.json
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
-### Storage
+This is added as the first migration in Prisma (`prisma/migrations/000_enable_pgvector/migration.sql`). Render's managed PostgreSQL supports pgvector out of the box as of PostgreSQL 15+.
 
-- **Index file:** `/ml-service/data/movies.index` — FAISS binary format
-- **ID map:** `/ml-service/data/id_map.json` — maps FAISS row index (int) → `movie_id` (UUID)
+---
 
-### Loading strategy
+### Index type: HNSW
 
-**In-memory on service start.** The Python FastAPI service loads the full index into RAM at startup.  
-Memory estimate: 50K movies × 384 dims × 4 bytes = ~77 MB. Well within a Render hobby instance (512 MB).
-
-```python
-@app.on_event("startup")
-async def load_index():
-    app.state.index = faiss.read_index("/data/movies.index")
-    app.state.id_map = json.load(open("/data/id_map.json"))
+```sql
+CREATE INDEX ON movie_embeddings USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64);
 ```
 
-### Rebuild cadence
-
-| Trigger | Action |
-|---|---|
-| After daily embedding generation job | Rebuild index; atomic file swap (`movies.index.tmp` → `movies.index`); service reloads on mtime check |
-| Manual via `POST /admin/rebuild-index` (internal) | For urgent re-indexing after large TMDB ingest |
-
-**Atomic rebuild:** Write to `movies.index.tmp`, then `os.rename()`. Service checks file mtime every 6 hours and hot-reloads without full restart.
-
-### Query contracts
-
-**`POST /recommend`** (internal only, no auth):
-```json
-Request:
-{
-  "query_vector": [0.023, -0.187, ...],
-  "top_k": 20,
-  "exclude_movie_ids": ["uuid1", "uuid2"]
-}
-
-Response:
-{
-  "results": [
-    { "movie_id": "uuid", "score": 0.923 },
-    ...
-  ]
-}
-```
-
-**`POST /similar`** (internal only):
-```json
-Request:
-{
-  "movie_id": "uuid",
-  "top_k": 20
-}
-
-Response:
-{
-  "results": [
-    { "movie_id": "uuid", "score": 0.891 },
-    ...
-  ]
-}
-```
-
-### Where the service lives
-
-| Environment | Location | Node.js calls |
+| Parameter | Value | Meaning |
 |---|---|---|
-| Local dev | `uvicorn main:app --port 8001` | `http://localhost:8001` |
-| Production | Separate Render service (same monorepo, `/ml-service` root) | Internal Render private network URL via `ML_SERVICE_URL` env var |
+| `m` | 16 | Number of bi-directional links per node — controls index size and recall |
+| `ef_construction` | 64 | Search width during build — higher = better recall, slower build |
+| Operator class | `vector_cosine_ops` | Optimises for `<=>` (cosine distance) queries |
+
+**Why HNSW, not IVFFlat:**
+- HNSW requires no training step and no re-indexing when rows are added. New movie embeddings are immediately queryable after `INSERT`.
+- IVFFlat must be trained on a representative sample of the dataset and re-built when data grows. Not appropriate for a live-growing catalogue.
+- At 50K movies, HNSW gives >98% recall with ~3ms per query — well within the SRS performance target of ≤ 500ms (p95).
+
+**User query vector index:** Also add an HNSW index on `user_preference_vectors.embedding` if you intend to query by user vector in future batch jobs. For Phase 1 this is optional since user preference lookups are single-row fetches by `user_id`, not similarity scans.
+
+---
+
+### Prisma integration
+
+Prisma does not natively understand the `vector` type yet. Two patterns work:
+
+**Option A — Prisma raw SQL (recommended for Phase 1):**
+
+```typescript
+// services/vectorSearch.service.ts
+import { prisma } from '../config/database';
+
+export async function findSimilarMovies(
+  queryVector: number[],
+  topK: number,
+  excludeMovieIds: string[] = []
+): Promise<{ movieId: string; score: number }[]> {
+  const vectorLiteral = `[${queryVector.join(',')}]`;
+  return prisma.$queryRaw<{ movie_id: string; score: number }[]>`
+    SELECT me.movie_id::text,
+           (1 - (me.embedding <=> ${vectorLiteral}::vector))::float AS score
+    FROM movie_embeddings me
+    WHERE me.movie_id != ALL(${excludeMovieIds}::uuid[])
+    ORDER BY me.embedding <=> ${vectorLiteral}::vector
+    LIMIT ${topK}
+  `;
+}
+
+export async function getMovieEmbedding(movieId: string): Promise<number[] | null> {
+  const rows = await prisma.$queryRaw<{ embedding: string }[]>`
+    SELECT embedding::text FROM movie_embeddings WHERE movie_id = ${movieId}::uuid
+  `;
+  if (!rows.length) return null;
+  return JSON.parse(rows[0].embedding); // pgvector serializes as "[0.1, -0.2, ...]"
+}
+```
+
+**Option B — `pgvector` npm package:** The `pgvector` npm package provides a `pg` driver plugin that adds `vector` type support. Works well if you're using `pg` directly, but requires bypassing Prisma's connection. Not recommended for Phase 1 — keep Prisma as the sole DB interface.
+
+---
+
+### Query contracts (internal to Node.js service — no HTTP)
+
+**User recommendation query:**
+```typescript
+// Called from recommendations.service.ts
+const userVector = await getUserPreferenceVector(userId);   // number[] from user_preference_vectors
+const alreadyRated = await getRatedMovieIds(userId);        // string[] from ratings table
+const results = await findSimilarMovies(userVector, 20, alreadyRated);
+// results: [{ movieId: "uuid", score: 0.923 }, ...]
+```
+
+**Movie similarity query:**
+```typescript
+// Called from movies.service.ts (GET /movies/:id/similar)
+const movieVector = await getMovieEmbedding(movieId);       // number[] from movie_embeddings
+const results = await findSimilarMovies(movieVector, 20, [movieId]);
+// results: [{ movieId: "uuid", score: 0.891 }, ...]
+```
+
+Both functions are pure TypeScript, live inside the Node.js backend, and hit PostgreSQL directly. No sidecar process, no serialization protocol, no port management.
+
+---
+
+### Index rebuild cadence
+
+With HNSW, **there is no manual rebuild**. The index updates automatically as rows are inserted. When the embedding generation job adds a new batch of movie vectors, each `INSERT INTO movie_embeddings` automatically updates the HNSW graph. The index is always current.
+
+The only case requiring a full index rebuild is a model change (different embedding dimension). That requires:
+1. Truncate `movie_embeddings`.
+2. Re-run `generateEmbeddings.job.ts` with the new model.
+3. `DROP INDEX` and `CREATE INDEX` the HNSW index for the new vector dimension.
+4. Bump `model_version` in all rows.
+
+---
+
+### Where the query runs
+
+| Environment | Similarity query location |
+|---|---|
+| Local dev | Inside Docker PostgreSQL container — `prisma.$queryRaw` via localhost:5432 |
+| Production | Inside Render managed PostgreSQL — same `$queryRaw` call, no change in application code |
+
+No environment-specific code paths. No extra services. The `ML_SERVICE_URL` environment variable from the FAISS plan is **not needed**.
 
 ---
 
@@ -911,8 +1009,8 @@ Required: Logo, avatar (profile panel), Watchlist link. Proposed additions below
 |---|---|
 | **Logo** | Navigation anchor — required. |
 | **Search bar (center)** | Search is a core Phase 1 feature (Step 10) and the entry point for vector-search recommendations. Center placement is the most discoverable position (matches SRS §11.3 authenticated nav). |
-| **Watchlist link** | Required by prompt. Also a key FAISS signal input — users should easily access and manage it. |
-| **Ratings (★)** | Shortcut to the user's rated movies. Justified for Phase 1 **specifically** because ratings are the **primary FAISS signal input** — the more movies a user rates, the better their preference vector becomes. A rating count badge gives users positive feedback that their ratings are improving recommendations. Without this, the signal-to-recommendation feedback loop is invisible to users, and they are less likely to rate. Deferring this shortcut would make the recommendation system feel opaque and unmotivating. |
+| **Watchlist link** | Required by prompt. Also a key pgvector recommendation signal — users should easily access and manage it. |
+| **Ratings (★)** | Shortcut to the user's rated movies. Justified for Phase 1 **specifically** because ratings are the **primary input to the user preference vector** — the more movies a user rates, the better their preference vector becomes and the more accurately pgvector can surface similar content. A rating count badge gives users positive feedback that their ratings are improving recommendations. Without this, the signal-to-recommendation feedback loop is invisible to users, and they are less likely to rate. Deferring this shortcut would make the recommendation system feel opaque and unmotivating. |
 | **Avatar dropdown** | Required by prompt. Shows display name, avatar, email; links to Settings and Logout. Profile editing lives in `/settings`, not the dropdown. |
 
 ### Not included in Phase 1 navbar
@@ -932,57 +1030,54 @@ Required: Logo, avatar (profile panel), Watchlist link. Proposed additions below
 
 ### Q1 — Embedding Model (CRITICAL)
 
-**Choice:** `all-MiniLM-L6-v2` (local, free, 384-dim) vs `text-embedding-3-small` (OpenAI, ~$0.02/1M tokens, 1536-dim)?
+**Choice:** `all-MiniLM-L6-v2` via `@xenova/transformers` (Node.js, free, 384-dim) vs `text-embedding-3-small` (OpenAI API, ~$0.02/1M tokens, 1536-dim)?
 
-**Implication:** Determines `embedding` column dimension, FAISS index dimension, and whether you have ongoing API cost. Local model requires more CPU/RAM in the Python service at startup.
+**Implication:** Determines the `vector(N)` dimension in the `movie_embeddings` and `user_preference_vectors` columns. **This cannot be changed after the migration is applied without truncating all embedding data and rebuilding the HNSW index.** Decide before writing migration 002.
 
-**Recommendation:** Start with `all-MiniLM-L6-v2` — zero cost, offline-capable, 384 dims is sufficient for CBF at this scale.
+- If `all-MiniLM-L6-v2` → `vector(384)`, runs fully offline in the Node.js process via ONNX Runtime.
+- If OpenAI → `vector(1536)`, requires an OpenAI API key and incurs per-call cost. Faster to implement (no model download), but adds an external dependency.
 
----
-
-### Q2 — pgvector Extension Availability (CRITICAL for schema)
-
-**Question:** Does your PostgreSQL host (Render/Railway) support the `pgvector` extension?
-
-**Implication:** If yes → `embedding` column type is `vector(384)` (native cosine similarity fallback if FAISS is down). If no → store as `JSONB` or `bytea`. This changes the Prisma schema and the Python loading code.
-
-**Action:** Check your host's PostgreSQL version and extension list before writing the migration.
+**Recommendation:** `all-MiniLM-L6-v2`. Zero cost, no external API dependency, 384 dims produces high-quality semantic similarity for English movie metadata at this scale.
 
 ---
 
-### Q3 — FAISS Service Failure Mode
+### Q2 — Prisma Raw SQL or `pgvector` npm Package?
 
-**Question:** Should the FAISS service fail hard (HTTP 503) if index is missing at startup, or degrade silently?
+**Question:** For the vector similarity queries, use `prisma.$queryRaw` with inline SQL (as shown in §7), or use the `pgvector` npm package with the native `pg` driver alongside Prisma?
 
-**Recommendation:** Fail with `INDEX_NOT_READY` (503). Node.js catches it and serves trending movies as fallback. Makes failure explicit and monitorable.
+**Implication:**
+- `prisma.$queryRaw` keeps Prisma as the single DB interface. Minor friction: vectors must be serialized as string literals. Fully typed with explicit casts.
+- `pgvector` npm package gives cleaner vector syntax but requires a separate `pg` pool instance, splitting your DB layer into two clients.
+
+**Recommendation:** `prisma.$queryRaw` for Phase 1. Keep the DB layer unified. The raw SQL is only needed for 2 query types (`findSimilarMovies`, `getMovieEmbedding`) — the boilerplate is minimal.
 
 ---
 
-### Q4 — Search Scope: Local DB Only or TMDB API Proxy?
+### Q3 — Search Scope: Local DB Only or TMDB API Proxy?
 
 **Question:** Should `GET /search/movies?q={query}` search only the locally ingested movies, or proxy to TMDB's search API (full catalogue)?
 
-**Implication:** TMDB proxy returns any movie, but the selected movie may not have an embedding yet. Requires on-demand embedding generation.
+**Implication:** TMDB proxy returns any movie, but the selected movie may not have an embedding yet (no row in `movie_embeddings` → pgvector query returns no results).
 
-**Recommendation:** Local DB only for Phase 1. Label the search as "searching our catalogue" in the UI. Avoids async embedding generation complexity.
+**Recommendation:** Local DB only for Phase 1. Label it "searching our catalogue" in the UI. Avoids the async embedding generation race condition.
 
 ---
 
-### Q5 — Rating Scale: 1–5 or 1–10?
+### Q4 — Rating Scale: 1–5 or 1–10?
 
 **From SRS D-001** — still unresolved.
 
-**Recommendation (SRS D-001):** 1–5 stars. Simpler UX and the FAISS approach doesn't change this. Decide before writing the `ratings` schema migration.
+**Recommendation (SRS D-001):** 1–5 stars. Simpler UX. The pgvector approach doesn't change this — the weighting logic (rating ≥ 4 → positive signal, ≤ 2 → negative signal) works the same regardless of scale. Decide before writing the `ratings` schema migration.
 
 ---
 
-### Q6 — Email Verification: Required Before Login?
+### Q5 — Email Verification: Required Before Login?
 
 **SRS BR-001 says yes.** This is clear — but it means you need a working email service from Step 2. Plan to use Nodemailer + Ethereal (or SendGrid sandbox) from day one of auth development.
 
 ---
 
-### Q7 — Watchlist Limit: Enforce 50 in Phase 1?
+### Q6 — Watchlist Limit: Enforce 50 in Phase 1?
 
 Since there are no subscription tiers in Phase 1, all users are "free."
 
@@ -992,18 +1087,22 @@ Since there are no subscription tiers in Phase 1, all users are "free."
 
 ---
 
-### Q8 — Embedding Job Orchestration
+### Q7 — Embedding Job Timing: Before or After HNSW Index Creation?
 
-**Options:**
-- **A)** Manual: run `python generate_embeddings.py` locally.
-- **B)** Automated inside Python service: cron inside FastAPI.
-- **C)** Orchestrated from Node.js: Node.js cron calls `POST /ml-service/admin/rebuild` after TMDB sync.
+**Question:** Should the HNSW index be created before or after the initial embedding batch run?
 
-**Recommendation:** Option C — keeps orchestration in the Node.js backend (which already owns TMDB sync), and the Python service remains a pure inference service.
+**Implication:** pgvector recommends building the HNSW index **after** the initial population (not before), because inserting millions of rows into an empty index is slower than bulk-loading then indexing. For 50K movies, the difference is minimal, but the ordering is still:
+
+1. Run `generateEmbeddings.job.ts` → populate `movie_embeddings`.
+2. Then `CREATE INDEX USING hnsw ...`.
+
+After that, incremental inserts (daily batch) automatically update the HNSW graph — no rebuild needed.
+
+**Recommendation:** Document this order explicitly in the migration notes so it's not accidentally reversed during deployment.
 
 ---
 
-### Q9 — Onboarding Quiz: Blocking Full-Page or Dismissible?
+### Q8 — Onboarding Quiz: Blocking Full-Page or Dismissible?
 
 **SRS §16.2 login flow** shows: `login success → {quiz_completed? No → Onboarding Quiz} → Home`.
 
@@ -1013,12 +1112,5 @@ Since there are no subscription tiers in Phase 1, all users are "free."
 
 ---
 
-### Q10 — Monorepo vs Separate Repos
-
-**Question:** Should `/ml-service` live in the same repository as `/backend` and `/frontend`?
-
-**Recommendation:** Same monorepo. Simplifies CI/CD coordination (TMDB sync → embedding generation → FAISS rebuild is a single pipeline). Use Render's monorepo service configuration to deploy `/backend` and `/ml-service` as separate services from the same repo.
-
----
-
 *End of Phase 1 Implementation Plan*
+
