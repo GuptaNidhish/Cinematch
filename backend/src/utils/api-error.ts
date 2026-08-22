@@ -1,9 +1,14 @@
 class ApiError extends Error {
+  statusCode: number;
+  data: unknown;
+  success: boolean;
+  errors: unknown[];
+
   constructor(
-    statusCode,
-    message = "Something Went Wrong!",
-    errors = [],
-    stack = ""
+    statusCode: number,
+    message: string = "Something Went Wrong!",
+    errors: unknown[] = [],
+    stack: string = ""
   ) {
     super(message);
     this.statusCode = statusCode;
