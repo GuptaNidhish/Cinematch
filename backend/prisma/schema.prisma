@@ -11,4 +11,45 @@ generator client {
 datasource db {
   provider = "postgresql"
 }
+enum Role {
+  USER
+  ADMIN
+}
+model User {
+  id       String @id @default(cuid())
+  name     String
+  username String @unique
+  password String
+  email    String @unique
+  avatarUrl String? @default("https://res.cloudinary.com/dxjv7gq3f/image/upload/v1690911680/avatars/default-avatar.png")
+  userRole Role   @default(USER)
+  isEmailVerified Boolean @default(false)
+  quizCompleted Boolean @default(false)
+  refreshToken String?
+  forgotPasswordToken String?
+  forgotPasswordTokenExpiry DateTime?
+  emailVerificationToken String?
+  emailVerificationTokenExpiry DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
 
+model Movie {
+  id                  String   @id @default(cuid())
+  tmdbId              Int      @unique
+  title               String
+  overview            String
+  releaseDate         DateTime?
+  language            String
+  genres              String[]
+  keywords            String[]
+  posterPath          String?
+  backdropPath        String?
+  trailerKey          String?
+  cast                String[]
+  director            String?
+  rating              Float
+  productionCompanies String[]
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
